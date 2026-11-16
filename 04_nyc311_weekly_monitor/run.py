@@ -525,6 +525,45 @@ def _validate_report(text: str, week_start_s: str, week_end_s: str,
                 f"the report: {sorted(orphans)}")
 
 
+def _check_report_history(before_week_start: dt.datetime) -> list[str]:
+    """Scan REPORTS_DIR for every existing weekly report and check that every
+    Sunday-week between the earliest one on disk and the week before this
+    run's own week is present. A run that silently fails (an uncaught
+    exception, or output that fails validation) leaves no trace anywhere
+    else - this is what catches that gap on its own, instead of waiting for
+    someone to notice a missing filename. Returns the missing week keys,
+    oldest first."""
+    existing = {
+        p.stem.removeprefix("weekly_service_requests_")
+        for p in REPORTS_DIR.glob("weekly_service_requests_*.md")
+    }
+    if not existing:
+        return []
+    earliest = dt.datetime.strptime(min(existing), "%y_%m_%d").replace(tzinfo=DATA_TZ)
+    missing = []
+    w = earliest
+    while w < before_week_start:
+        key = w.strftime("%y_%m_%d")
+        if key not in existing:
+            missing.append(key)
+        w += dt.timedelta(days=7)
+    return missing
+
+
+def _notify_missing_reports(missing: list[str]) -> None:
+    """Best-effort native macOS notification when _check_report_history finds
+    a gap. Never lets a notification problem mask or replace the actual run."""
+    try:
+        msg = f"{len(missing)} missing report(s): {', '.join(missing)}"[:200]
+        subprocess.run(
+            ["osascript", "-e",
+             f'display notification "{msg}" with title '
+             f'"NYC 311 Weekly Monitor — missing report(s) found"'],
+            timeout=10, capture_output=True)
+    except Exception:  # noqa: BLE001 - notifying is never allowed to raise
+        pass
+
+
 def _notify_failure(detail: str) -> None:
     """Best-effort native macOS notification on a real run's failure. Never
     lets a notification problem mask or replace the actual error."""
@@ -606,6 +645,54 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return a
 
 
+def _generate_and_write(key: str, week_start: dt.datetime, week_end: dt.datetime,
+                         report_path: Path, dry_run: bool,
+                         print_prompt: bool = False) -> tuple[str, str]:
+    """Runs the no-data check, analysis, and (on a real run) the write for
+    one week - the same steps main() runs for its own target week. Callers
+    must only invoke this for a week whose report doesn't exist yet. Returns
+    (status, detail), using the same status strings written to
+    state/last_run.json."""
+    week_start_s, week_end_s = soql_ts(week_start), soql_ts(week_end)
+
+    try:
+        count = fetch_week_count(week_start, week_end)
+    except GatherError as exc:
+        log(f"ERROR checking data availability for {key}: {exc}")
+        return "error", str(exc)
+
+    if count == 0:
+        msg = f"No NYC 311 data found for {week_start_s} to {week_end_s}; nothing to report."
+        log(f"SKIPPED (no data) - {msg}")
+        return "skipped_no_data", msg
+    log(f"data available - {count} requests found for the week {key}")
+
+    _reset_charts_staging()
+    generated_at_s = dt.datetime.now(GENERATION_TZ).strftime(f"%Y-%m-%d %H:%M {RUN_TIMEZONE}")
+    count_s = f"{count:,}"
+    try:
+        report_text = run_analysis(key, week_start_s, week_end_s, generated_at_s,
+                                   count_s, print_prompt=print_prompt)
+    except Exception as exc:  # noqa: BLE001 - keep the real Reports/ folder intact
+        log(f"ERROR generating report for {key}: {exc}")
+        return "error", str(exc)
+
+    if dry_run:
+        PREVIEW_FILE.parent.mkdir(parents=True, exist_ok=True)
+        PREVIEW_FILE.write_text(report_text)
+        detail = (f"dry run - real Reports/ NOT touched; preview at "
+                  f"{PREVIEW_FILE.relative_to(PROJECTS_ROOT)} ({len(report_text)} bytes)")
+        log(detail)
+        return "ok", detail
+
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(report_text)
+    _finalize_charts(report_text)
+    detail = f"wrote {report_path.relative_to(PROJECTS_ROOT)} ({len(report_text)} bytes, {count} requests)"
+    log(detail)
+    return "ok", detail
+
+
 def main(argv: list[str] | None = None) -> int:
     global _LOG_TO_FILE
     args = parse_args(argv)
@@ -621,6 +708,22 @@ def main(argv: list[str] | None = None) -> int:
     mode = "DRY RUN" if args.dry_run else "run"
     log(f"{mode} start - week {key} ({week_start_s} -> {week_end_s} America/New_York)")
 
+    missing = _check_report_history(week_start)
+    if missing:
+        log(f"history check - {len(missing)} missing report(s) found: {missing}; "
+            f"backfilling before this week's run")
+        for mkey in missing:
+            m_start = dt.datetime.strptime(mkey, "%y_%m_%d").replace(tzinfo=DATA_TZ)
+            m_end = m_start + dt.timedelta(days=7)
+            m_path = REPORTS_DIR / f"weekly_service_requests_{mkey}.md"
+            if m_path.exists():  # defensive only - _check_report_history already excludes these
+                continue
+            m_status, m_detail = _generate_and_write(
+                mkey, m_start, m_end, m_path, args.dry_run, args.print_prompt)
+            log(f"backfill {mkey} - {m_status}: {m_detail}")
+            if m_status == "error" and not args.dry_run:
+                _notify_failure(f"auto-backfill of {mkey} failed: {m_detail}")
+
     # 1. duplicate check — checked against the REAL report path even on
     #    --dry-run, since this is one of the required guardrails, not part
     #    of what --dry-run is meant to sandbox.
@@ -630,47 +733,18 @@ def main(argv: list[str] | None = None) -> int:
         _record("skipped_duplicate", msg, entry=key)
         return 0
 
-    # 2. no-new-data check (fetch_week_count -> http_get_json already retries
-    #    internally; do not wrap it in a second _retry here too - that was a
-    #    real bug (nested retries -> up to 9 attempts instead of 3).
-    try:
-        count = fetch_week_count(week_start, week_end)
-    except GatherError as exc:
-        log(f"ERROR checking data availability: {exc}")
-        _record("error", str(exc), entry=key)
+    # 2-3. no-new-data check + analysis for this run's own target week
+    status, detail = _generate_and_write(
+        key, week_start, week_end, report_path, args.dry_run, args.print_prompt)
+    if status == "error":
+        _record("error", detail, entry=key)
         return 1
-
-    if count == 0:
-        msg = f"No NYC 311 data found for {week_start_s} to {week_end_s}; nothing to report."
-        log(f"SKIPPED (no data) - {msg}")
-        _record("skipped_no_data", msg, entry=key)
+    if status == "skipped_no_data":
+        _record(status, detail, entry=key)
         return 0
-    log(f"data available - {count} requests found for the week")
-
-    # 3. analysis (Claude fetches, analyzes, and writes the report text)
-    _reset_charts_staging()
-    generated_at_s = dt.datetime.now(GENERATION_TZ).strftime(f"%Y-%m-%d %H:%M {RUN_TIMEZONE}")
-    count_s = f"{count:,}"
-    try:
-        report_text = run_analysis(key, week_start_s, week_end_s, generated_at_s,
-                                   count_s, print_prompt=args.print_prompt)
-    except Exception as exc:  # noqa: BLE001 - keep the real Reports/ folder intact
-        log(f"ERROR generating report: {exc}")
-        _record("error", str(exc), entry=key)
-        return 1
-
     if args.dry_run:
-        PREVIEW_FILE.parent.mkdir(parents=True, exist_ok=True)
-        PREVIEW_FILE.write_text(report_text)
-        log(f"dry run - real Reports/ NOT touched; preview at "
-            f"{PREVIEW_FILE.relative_to(PROJECTS_ROOT)} ({len(report_text)} bytes)")
         return 0
 
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(report_text)
-    _finalize_charts(report_text)
-    detail = f"wrote {report_path.relative_to(PROJECTS_ROOT)} ({len(report_text)} bytes, {count} requests)"
-    log(detail)
     _record("ok", detail, entry=key)
     return 0
 

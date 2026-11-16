@@ -143,6 +143,14 @@ place for inspection.
    week. If `0`, log it, record `status: "skipped_no_data"`, exit 0, and
    **write no file** — so a later retry can still succeed if this was source
    lag rather than a genuinely empty week.
+3. **Report history check** — every run (including `--dry-run`) scans
+   `Reports/` and checks that every Sunday-week between the earliest report
+   on disk and the week before this run's own week has a file. A run that
+   fails silently (an uncaught exception, or output that fails validation)
+   leaves no other trace, so this is what catches the gap on its own next
+   time the job runs, instead of waiting for it to be noticed by eye. Any gap
+   is logged and, on a real run, raised as a native notification; it never
+   blocks the current run.
 
 ## Data source
 
