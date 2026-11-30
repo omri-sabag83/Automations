@@ -406,6 +406,8 @@ def http_get_json(url: str, headers: dict | None = None):
             raise GatherError(f"HTTP {exc.code} for {url}") from exc
         except urllib.error.URLError as exc:
             raise _TransientHTTP(f"network error for {url}: {exc.reason}") from exc
+        except OSError as exc:
+            raise _TransientHTTP(f"socket error for {url}: {exc}") from exc
 
     return _retry(_once, attempts=3, base_delay=2, transient=(_TransientHTTP,))
 
