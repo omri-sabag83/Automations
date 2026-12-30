@@ -246,6 +246,8 @@ REQUIRED DELIVERABLE SHAPE — the report has exactly TWO top-level (# )
 parts, clearly separated. Do not nest the second part under the first;
 they are siblings, not parent/child. (Markdown, plain text only — no code
 fences around the whole thing):
+  Write "vs." with its dot (e.g. "451 vs. 337"), never "vs", except
+  inside a hyphenated compound ("leading-vs-lagging").
 
   PART 1 — the executive summary:
   1. Start on the very first line with exactly: # Executive Summary
